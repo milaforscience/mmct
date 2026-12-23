@@ -1,14 +1,19 @@
+import ast
+import copy
 import logging
+import math
+import math
 import os
 import gc
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from omegaconf import DictConfig, OmegaConf
 from hydra.core.hydra_config import HydraConfig
 import pandas as pd
 import numpy as np
+from sklearn.model_selection import KFold, train_test_split
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -16,7 +21,7 @@ from collections import OrderedDict, defaultdict
 
 import torch
 from torch.optim.optimizer import Optimizer
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import ConcatDataset, Dataset, DataLoader, Subset, random_split
 from torch import nn
 
 
@@ -42,6 +47,211 @@ data_type_np = np.float32
 
 LOG = logging.getLogger("crys_former")
 ROOT = Path(__file__).parent.parent.parent
+
+
+
+def _get_target_scaler(dataset: Optional[Dataset]) -> Scaler | None:
+    if dataset is None:
+        return None
+    if isinstance(dataset, Subset):
+        return _get_target_scaler(dataset.dataset)
+    if isinstance(dataset, ConcatDataset):
+        for child in dataset.datasets:
+            return _get_target_scaler(child)
+    if hasattr(dataset, "target_scaler"):
+        return dataset.target_scaler
+    else:
+        return None
+
+
+def _has_fold_column(dataset: Optional[Dataset]) -> bool:
+    data = getattr(dataset, "data", None)
+    columns = getattr(data, "columns", None)
+    if columns is None:
+        return False
+    try:
+        return "Fold" in columns
+    except TypeError:
+        return False
+
+
+def _dataset_with_data_rows(dataset: Dataset, row_indices: List[int]) -> Dataset:
+    clone = copy.copy(dataset)
+    clone.data = dataset.data.iloc[list(row_indices)].reset_index(drop=True)
+    
+    return clone
+
+
+def _set_target_scaler(dataset: Optional[Dataset], scaler: Optional[Scaler]) -> None:
+    if dataset is None:
+        return
+    if isinstance(dataset, Subset):
+        _set_target_scaler(dataset.dataset, scaler)
+        return
+    if isinstance(dataset, ConcatDataset):
+        for child in dataset.datasets:
+            _set_target_scaler(child, scaler)
+        return
+    if hasattr(dataset, "set_target_scaler"):
+        dataset.set_target_scaler(scaler)
+
+
+def configure_target_scaling( train_data: Dataset, val_data: Optional[Dataset] = None, test_data: Optional[Dataset] = None) -> Scaler:
+    """Fit target scaling on train_data and attach it to all active splits."""
+    scaler = train_data.fit_target_scaler()
+    for dataset in (val_data, test_data):
+        _set_target_scaler(dataset, scaler)
+    return scaler
+
+
+def split_train_val( trainset: Dataset, val_split_ratio: float, seed: int) -> Tuple[Dataset, Optional[Dataset]]:
+    if val_split_ratio <= 0 or val_split_ratio >= 1:
+        raise ValueError("val_split_ratio must be greater than 0 and less than 1")
+
+    indices = list(range(len(trainset)))
+    n_val = math.ceil(len(indices) * val_split_ratio)
+    n_train = len(indices) - n_val
+
+    data = getattr(trainset, "data", None)
+    if data is not None:
+        stratify = None
+        if _has_fold_column(trainset):
+            stratify = data["Fold"]
+            n_folds = stratify.nunique(dropna=True)
+            if n_val < n_folds or n_train < n_folds:
+                raise ValueError(
+                    "val_split_ratio creates too few train/val rows to preserve all Fold values"
+                )
+            if stratify.value_counts(dropna=False).min() < 2:
+                raise ValueError(
+                    "Cannot stratify train/val split because at least one Fold has fewer than 2 rows"
+                )
+            LOG.info('Using Fold column to stratify train/val split')
+
+        train_idx, val_idx = train_test_split(
+            indices,
+            test_size=val_split_ratio,
+            random_state=seed,
+            shuffle=True,
+            stratify=stratify,
+        )
+        return (
+            _dataset_with_data_rows(trainset, train_idx),
+            _dataset_with_data_rows(trainset, val_idx),
+        )
+
+    try:
+        LOG.info('Random splitting done here on')
+        generator = torch.Generator().manual_seed(seed)
+        return random_split(trainset, [n_train, n_val], generator=generator)
+    except:
+        raise ValueError("Unable to split trainset into train/val")
+
+
+
+def _fold_values(dataset: Dataset) -> List[Any]:
+    return sorted(dataset.data["Fold"].dropna().unique().tolist())
+
+
+def _indices_for_fold(dataset: Dataset, fold: Any) -> List[int]:
+    mask = dataset.data["Fold"].eq(fold)
+    return [i for i, flag in enumerate(mask.tolist()) if flag]
+
+
+def make_crossval_splits(
+    train_data: Dataset,
+    val_data: Dataset,
+    folds: int,
+    seed: int = 12345,
+    test_data: Optional[Dataset] = None,
+) -> Tuple[List[Dataset], List[Optional[Dataset]]]:
+    """
+    Create cross-validation splits using K-Fold.
+
+    Args:
+        train_data (Dataset): Full training dataset.
+        val_data (Dataset): Validation dataset.
+        folds (int): Number of folds for cross-validation.
+        seed (int): Random seed for reproducibility.
+        val_data (Dataset, optional): Explicit validation dataset. When it has
+            a Fold column, fold k validates on val_data[Fold==k].
+        test_data (Dataset, optional): When provided and its csv has a Fold
+            column, activates the preprocess_mb.py protocol: fold k trains on
+            train_data[Fold==k] (the official 80% from get_train_and_val_data)
+            and validates on test_data[Fold==k] (the clean 20% from
+            get_test_data). When None or test_data has no Fold column, falls
+            back to the legacy convention where Fold==k in train_data already
+            marks the holdout rows.
+
+    Returns:
+        tuple: (train_folds, val_folds), or ([train_data], [None]) if no folds used.
+    """
+
+    if folds > 1:
+        train_folds, val_folds, test_folds = [], [], []
+        if _has_fold_column(train_data):
+            LOG.info(
+                "train_data has a Fold column, using it to split train and val data"
+            )
+            train_fold_values = _fold_values(train_data)
+            fold_values = train_fold_values[:folds]
+
+            for fold in fold_values:
+                train_idx = _indices_for_fold(train_data, fold)
+                train_folds.append(_dataset_with_data_rows(train_data, train_idx))
+            if _has_fold_column(val_data):
+                val_fold_values = _fold_values(val_data)
+                missing = [fold for fold in fold_values if fold not in val_fold_values]
+                if missing:
+                    raise ValueError(
+                        "val_data is missing Fold value(s) required by train_data: "
+                        f"{missing}"
+                    )
+
+                for fold in fold_values:
+                    val_idx = _indices_for_fold(val_data, fold)
+                    val_folds.append(_dataset_with_data_rows(val_data, val_idx))
+            if test_data is not None and _has_fold_column(test_data):
+                test_fold_values = _fold_values(test_data)
+                missing = [fold for fold in fold_values if fold not in test_fold_values]
+                if missing:
+                    raise ValueError(
+                        "test_data is missing Fold value(s) required by train_data: "
+                        f"{missing}"
+                    )
+
+                for fold in fold_values:
+                    test_idx = _indices_for_fold(test_data, fold)
+                    test_folds.append(_dataset_with_data_rows(test_data, test_idx))
+        else:
+            # test data is not needed here, combine train and val and kfold on the combined data
+            LOG.warning(
+                "train_data has no Fold column, using KFold to split train and val data"
+            )   
+            splits = KFold(n_splits=folds, shuffle=True, random_state=seed)
+            train_val_data = ConcatDataset([train_data, val_data])
+            train_val_idx = list(range(len(train_val_data)))
+            train_val_splits = [k for k in splits.split(train_val_idx)]
+            assert len(train_val_splits) == folds, "KFold did not produce the expected number of splits"
+            for i in range(len(train_val_splits)):
+                train_split, val_split = train_val_splits[i]
+                train_folds.append(_dataset_with_data_rows(train_val_data, train_split.tolist()))
+                val_folds.append(_dataset_with_data_rows(train_val_data, val_split.tolist()))
+        if not (len(train_folds) == len(val_folds) == folds):
+            raise ValueError("train and validation folds must match folds")
+        if test_data is not None:
+            return (
+                train_folds,
+                val_folds,
+                test_folds if test_folds else [test_data] * folds,
+            )
+        return train_folds, val_folds
+    else:
+        # return the whole training set if folds are 0 or 1
+        if test_data is not None:
+            return [[train_data], [val_data], [test_data]]
+        return [[train_data], [val_data]]
+
 
 # %%
 def get_obj_size(obj):
@@ -404,34 +614,34 @@ def count_gs_param_combinations(d):
     return cnt, cnt_dict
 
 
-# %%
-class Scaler():
-    def __init__(self, data):
-        self.data = torch.as_tensor(data)
-        self.mean = torch.mean(self.data)
-        self.std = torch.std(self.data)
+# # %%
+# class Scaler():
+#     def __init__(self, data):
+#         self.data = torch.as_tensor(data)
+#         self.mean = torch.mean(self.data)
+#         self.std = torch.std(self.data)
 
-    def scale(self, data):
-        data = torch.as_tensor(data)
-        mean = self.mean.to(device=data.device, dtype=data.dtype)
-        std = self.std.to(device=data.device, dtype=data.dtype)
-        data_scaled = (data - mean) / std
-        return data_scaled
+#     def scale(self, data):
+#         data = torch.as_tensor(data)
+#         mean = self.mean.to(device=data.device, dtype=data.dtype)
+#         std = self.std.to(device=data.device, dtype=data.dtype)
+#         data_scaled = (data - mean) / std
+#         return data_scaled
 
-    def unscale(self, data_scaled):
-        data_scaled = torch.as_tensor(data_scaled)
-        mean = self.mean.to(device=data_scaled.device, dtype=data_scaled.dtype)
-        std = self.std.to(device=data_scaled.device, dtype=data_scaled.dtype)
-        data = data_scaled * std + mean
-        return data
+#     def unscale(self, data_scaled):
+#         data_scaled = torch.as_tensor(data_scaled)
+#         mean = self.mean.to(device=data_scaled.device, dtype=data_scaled.dtype)
+#         std = self.std.to(device=data_scaled.device, dtype=data_scaled.dtype)
+#         data = data_scaled * std + mean
+#         return data
 
-    def state_dict(self):
-        return {'mean': self.mean,
-                'std': self.std}
+#     def state_dict(self):
+#         return {'mean': self.mean,
+#                 'std': self.std}
 
-    def load_state_dict(self, state_dict):
-        self.mean = state_dict['mean']
-        self.std = state_dict['std']
+#     def load_state_dict(self, state_dict):
+#         self.mean = state_dict['mean']
+#         self.std = state_dict['std']
 
 
 class DummyScaler():
@@ -619,64 +829,63 @@ def get_edm(path, elem_prop='mat2vec', n_elements='infer',
 
 
 # %%
-class EDM_CsvLoader():
-    """
-    Parameters
-    ----------
-    csv_data: str
-        name of csv file containing cif and properties
-    csv_val: str
-        name of csv file containing cif and properties
-    val_frac: float, optional (default=0.75)
-        train/val ratio if val_file not given
-    batch_size: float, optional (default=64)
-        Step size for the Gaussian filter
-    random_state: int, optional (default=123)
-        Random seed for sampling the dataset. Only used if validation data is
-        not given.
-    shuffle: bool (default=True)
-        Whether to shuffle the datasets or not
-    """
+class Scaler():
+    def __init__(self, data):
+        self.data = torch.as_tensor(data)
+        self.mean = torch.mean(self.data)
+        self.std = torch.std(self.data)
 
-    def __init__(self, csv_data, tokens={}, scale_lp={}, data_path = '', batch_size=64,
-                 num_workers=1, random_state=0, shuffle=True,
-                 pin_memory=True, n_elements=6, inference=False,
-                 verbose=True,
-                 drop_unary=True,
-                 scale=True):
-        self.csv_data = csv_data
-        self.tokens = tokens
-        self.scale_lp = scale_lp
-        self.data_path = data_path
-        self.main_data = list(get_edm(self.csv_data, elem_prop='mat2vec',
-                                      n_elements=n_elements,
-                                      tokens = tokens,
-                                      inference=inference,
-                                      verbose=verbose,
-                                      drop_unary=drop_unary,
-                                      scale=scale))
-        self.n_train = len(self.main_data[0])
-        self.n_elements = self.main_data[0].shape[1]//2
+    def scale(self, data):
+        data = torch.as_tensor(data)
+        mean = self.mean.to(device=data.device, dtype=data.dtype)
+        std = self.std.to(device=data.device, dtype=data.dtype)
+        data_scaled = (data - mean) / std
+        return data_scaled
 
-        self.batch_size = batch_size
-        self.pin_memory = pin_memory
-        self.num_workers = num_workers
-        self.shuffle = shuffle
-        self.random_state = random_state
+    def unscale(self, data_scaled):
+        data_scaled = torch.as_tensor(data_scaled)
+        mean = self.mean.to(device=data_scaled.device, dtype=data_scaled.dtype)
+        std = self.std.to(device=data_scaled.device, dtype=data_scaled.dtype)
+        data = data_scaled * std + mean
+        return data
 
-    def get_data_loaders(self, inference=False):
-        '''
-        Input the dataset, get train test split
-        '''
-        shuffle = not inference  # don't shuffle data when inferencing
-        pred_dataset = EDMDataset(self.main_data, self.n_elements, self.scale_lp, self.data_path)
-        pred_loader = DataLoader(pred_dataset,
-                                 batch_size=self.batch_size,
-                                 pin_memory=self.pin_memory,
-                                 shuffle=shuffle,
-                                 num_workers=self.num_workers)
-        return pred_loader
+    def state_dict(self):
+        return {'mean': self.mean,
+                'std': self.std}
 
+    def load_state_dict(self, state_dict):
+        self.mean = state_dict['mean']
+        self.std = state_dict['std']
+
+
+# # %%
+# class Scaler():
+#     def __init__(self, data):
+#         self.data = torch.as_tensor(data)
+#         self.mean = torch.mean(self.data)
+#         self.std = torch.std(self.data)
+
+#     def scale(self, data):
+#         data = torch.as_tensor(data)
+#         mean = self.mean.to(device=data.device, dtype=data.dtype)
+#         std = self.std.to(device=data.device, dtype=data.dtype)
+#         data_scaled = (data - mean) / std
+#         return data_scaled
+
+#     def unscale(self, data_scaled):
+#         data_scaled = torch.as_tensor(data_scaled)
+#         mean = self.mean.to(device=data_scaled.device, dtype=data_scaled.dtype)
+#         std = self.std.to(device=data_scaled.device, dtype=data_scaled.dtype)
+#         data = data_scaled * std + mean
+#         return data
+
+#     def state_dict(self):
+#         return {'mean': self.mean,
+#                 'std': self.std}
+
+#     def load_state_dict(self, state_dict):
+#         self.mean = state_dict['mean']
+#         self.std = state_dict['std']
 
 def setup_logging(level: int = logging.INFO, force: bool = False) -> None:
     """Configure the Python logging system for this project."""
@@ -1028,6 +1237,91 @@ def sort_batched(idx, mat):
     mat_sorted = torch.gather(mat, dim=1, index=mat_order)
 
     return idx_sorted, mat_sorted
+
+
+def parse_cached_geometry_value(value):
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and stripped[0] in "[({":
+            try:
+                return ast.literal_eval(stripped)
+            except (SyntaxError, ValueError):
+                return value
+    return value
+
+
+def normalize_cached_pdd(value):
+    value = parse_cached_geometry_value(value)
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return np.stack([np.asarray(row, dtype=np.float32) for row in value])
+    try:
+        array = np.asarray(value, dtype=np.float32)
+    except ValueError:
+        array = np.stack([np.asarray(row, dtype=np.float32) for row in value])
+    if array.ndim != 2:
+        raise ValueError(f"Expected cached PDD to be 2D, got shape {array.shape}")
+    return array
+
+
+def normalize_cached_geo_tokens(value):
+    value = parse_cached_geometry_value(value)
+    return [int(token) for token in value]
+
+
+# class Scaler:
+#     """Standardize regression targets and invert predictions back to real units."""
+
+#     def __init__(self, data=None, mean=None, std=None, eps: float = 1e-12):
+#         self.eps = eps
+#         if data is not None:
+#             self.fit(data)
+#         elif mean is not None and std is not None:
+#             self.mean = torch.as_tensor(mean, dtype=torch.float32)
+#             self.std = self._safe_std(torch.as_tensor(std, dtype=torch.float32))
+#         else:
+#             raise ValueError("Scaler requires either data or mean/std values")
+
+#     def _as_float_tensor(self, data):
+#         return torch.as_tensor(data, dtype=torch.float32)
+
+#     def _safe_std(self, std):
+#         std = torch.as_tensor(std, dtype=torch.float32)
+#         if not torch.isfinite(std).all() or torch.any(torch.abs(std) < self.eps):
+#             return torch.ones_like(std)
+#         return std
+
+#     def _stat_like(self, stat, data):
+#         return stat.to(device=data.device, dtype=data.dtype)
+
+#     def fit(self, data):
+#         data = self._as_float_tensor(data)
+#         self.mean = torch.mean(data)
+#         self.std = self._safe_std(torch.std(data, unbiased=False))
+#         return self
+
+#     def scale(self, data):
+#         data = self._as_float_tensor(data)
+#         mean = self._stat_like(self.mean, data)
+#         std = self._stat_like(self.std, data)
+#         data_scaled = (data - mean) / std
+#         return data_scaled
+
+#     def unscale(self, data_scaled):
+#         data_scaled = self._as_float_tensor(data_scaled)
+#         mean = self._stat_like(self.mean, data_scaled)
+#         std = self._stat_like(self.std, data_scaled)
+#         data = data_scaled * std + mean
+#         return data
+
+#     def state_dict(self):
+#         return {"mean": self.mean, "std": self.std}
+
+#     def load_state_dict(self, state_dict):
+#         self.mean = torch.as_tensor(state_dict["mean"], dtype=torch.float32)
+#         self.std = self._safe_std(
+#             torch.as_tensor(state_dict["std"], dtype=torch.float32)
+#         )
+#         return self
 
 # %%
 if __name__ == '__main__':

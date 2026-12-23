@@ -5,16 +5,21 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "average-minimum-distance>=1.6.1",
     "hydra-core>=1.4.0.dev0",
     "lightning>=2.6.6",
     "matplotlib>=3.11.2",
     "numpy>=2.5.4",
     "pandas>=3.0.6",
+    "pyarrow>=26.0.1",
+    "pymatgen>=2026.10.24",
     "scikit-learn>=1.9.1",
     "seaborn>=0.13.2",
     "torch==2.14.1",
     "tqdm>=4.70.1",
     "wandb>=0.31.0",
+    #   "pyarrow>=12.0",
+    #   "pyyaml==6.0.2",
 ]
 [[tool.uv.index]]
 name = "pytorch-cu126"

@@ -2,7 +2,7 @@
 #SBATCH --job-name=train
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=400G
+#SBATCH --mem=64G
 #SBATCH --time=24:00:00
 #SBATCH --output=%x_%j.out
 #SBATCH --error=%x_%j.out
@@ -15,17 +15,29 @@
 
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-    echo "Usage: sbatch $0 <task>"
-    echo "Example: sbatch $0 eform"
+if [ "$#" -lt 1 ]; then
+    echo "Usage: sbatch $0 <task> [Hydra overrides...]" >&2
+    echo "Example: sbatch $0 eform model.arch.norm=false" >&2
     exit 1
 fi
 
 TASK="$1"
+shift
+HYDRA_OVERRIDES=("$@")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_DIR="${SLURM_SUBMIT_DIR:-$SCRIPT_DIR/../..}"
 RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+
+
+export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-/home/mila/o/onabolao/scratch/mmct-venv}"
+export UV_CACHE_DIR="/home/mila/o/onabolao/scratch/mmct-cache"
+
+if [[ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]]; then
+    printf 'Python environment not found at %s\n' "$UV_PROJECT_ENVIRONMENT" >&2
+    exit 1
+fi
+
 
 if [ ! -f "$RUN_DIR/run.py" ]; then
     echo "train.sh must be submitted from the project root/current run directory." >&2
@@ -40,8 +52,8 @@ if [[ ! "$TASK" =~ ^[a-zA-Z0-9_]+$ ]] || [ ! -f "$RUN_DIR/config/task/$TASK.yaml
     exit 1
 fi
 
-if [ ! -x "$RUN_DIR/.venv/bin/python" ]; then
-    echo "Python environment not found at: $RUN_DIR/.venv/bin/python" >&2
+if [ ! -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]; then
+    echo "Python environment not found at: $UV_PROJECT_ENVIRONMENT/bin/python" >&2
     exit 1
 fi
 
@@ -54,14 +66,14 @@ RESULTS_DIR="$RUN_DIR"
 
 cd "$RUN_DIR"
 
-export PYTHONPATH="$RUN_DIR${PYTHONPATH:+:$PYTHONPATH}"
-export HYDRA_FULL_ERROR=1
 
 echo "Task: $TASK"
 echo "Project: $RUN_DIR"
 echo "Results: $RESULTS_DIR"
 
-exec "$RUN_DIR/.venv/bin/python" -u "$RUN_DIR/run.py" \
+
+uv run --no-sync "$RUN_DIR/run.py" \
     task="$TASK" \
     "hydra.run.dir=$RESULTS_DIR" \
-    hydra.job.chdir=false
+    hydra.job.chdir=false \
+    "${HYDRA_OVERRIDES[@]}"

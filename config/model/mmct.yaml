@@ -15,11 +15,28 @@ arch:
   lp_inp: 6
   lp_hidden: 256
   lp_batch_norm: True
+  wk_pairwise_heads: 4
+  wk_fc_dim: 512
+  wk_pairwise_layers: 2
+  wk_pairwise_attn: False
+  wk_embed_file: None
+  use_pretrained_wk: False
+  geo_apply_weights: False
+  apply_attention: True
+  use_cls_token: True
+  cls_token: True 
+  norm: True
+  wk_droprate: 0.1
+  k: 256
+  context_len:
+    comp: 10
+    sg: 5
+    wk: 20
   enable_mod:
-    sg: false
-    lp: false
-    wk: false
-    geo: false
+    sg: True
+    lp: True
+    wk: True
+    geo: True
 optim:
   losscurve: true
   early_stopping: true

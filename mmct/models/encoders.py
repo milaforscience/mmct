@@ -195,7 +195,7 @@ class WyckoffEncoder(nn.Module):
         
         x_wke, x_wki = sort_batched(x_wke, x_wki)
 
-#   x = (x * mask).sum(dim=1) / mask.sum(dim=1)  
+        # x = (x * mask).sum(dim=1) / mask.sum(dim=1)  
         return x_wki
 
 class GeometryEncoder(nn.Module):

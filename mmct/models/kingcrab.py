@@ -1,10 +1,12 @@
 from pathlib import Path
+from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from mmct.models.encoders import GeometryEncoder, LatticeParametersEncoder, SpaceGroupEncoder, WyckoffEncoder
 from mmct.utils.utils import rank_zero_info, sort_batched
@@ -55,7 +57,7 @@ class ResidualNetwork(nn.Module):
 # %%
 class Embedder(nn.Module):
     def __init__(self,
-                 d_model):
+                 d_model, tokens: Dict[str, int]):
         super().__init__()
         self.d_model = d_model
 
@@ -65,11 +67,13 @@ class Embedder(nn.Module):
         # mat2vec = f'{elem_dir}/onehot.csv'  # onehot encoding (atomic number)
         # mat2vec = f'{elem_dir}/random_200.csv'  # random vec for elements
 
-        cbfv = pd.read_csv(mat2vec, index_col=0).values
-        feat_size = cbfv.shape[-1]
+        mat2vec = pd.read_csv(mat2vec, index_col=0)
+        feat_size = mat2vec.shape[-1]
         self.fc_mat2vec = nn.Linear(feat_size, d_model)
-        zeros = np.zeros((1, feat_size))
-        cat_array = np.concatenate([zeros, cbfv])
+        cat_array = np.zeros((max(tokens.values(), default=-1) + 1, feat_size))
+        for element, token_index in tokens.items():
+            if element in mat2vec.index:
+                cat_array[token_index] = mat2vec.loc[element].to_numpy()
         cat_array = torch.as_tensor(cat_array, dtype=data_type_torch)
         self.cbfv = nn.Embedding.from_pretrained(cat_array) \
             .to(dtype=data_type_torch)
@@ -133,6 +137,7 @@ class Encoder(nn.Module):
                  d_model,
                  N,
                  heads,
+                 tokens: Dict[str, int],
                  frac=False,
                  attn=True):
         super().__init__()
@@ -141,7 +146,7 @@ class Encoder(nn.Module):
         self.heads = heads
         self.fractional = frac
         self.attention = attn
-        self.embed = Embedder(d_model=self.d_model)
+        self.embed = Embedder(d_model=self.d_model, tokens=tokens)
         self.pe = FractionalEncoder(self.d_model, resolution=5000, log10=False)
         self.ple = FractionalEncoder(self.d_model, resolution=5000, log10=True)
 
@@ -185,7 +190,7 @@ class Encoder(nn.Module):
         if mask is not None:
             x = x.masked_fill(hmask == 0, 0)
 
-        return x
+        return x # bs, comp_len, d_model
 
 
 # %%
@@ -199,16 +204,20 @@ class CrabNet(nn.Module):
                  tokens = {},
                  **kwargs):
         super().__init__()
-        self.avg = True
+        self.use_cls_token = kwargs.get('use_cls_token', None)
         self.out_dims = out_dims
         self.d_model = d_model
         self.N = N
         self.heads = heads
         self.tokens = tokens
+        self.apply_attention = kwargs.get('apply_attention', False)
         self.encoder = Encoder(d_model=self.d_model,
                                N=self.N,
-                               heads=self.heads)
+                               heads=self.heads,
+                               tokens=tokens.get("comp", {}))
         self.enable_mod = kwargs.get('enable_mod', {})
+        if kwargs.get('norm', False):
+            self.comp_norm = nn.LayerNorm(self.d_model)
 
         if self.enable_mod.get('sg', False):
             rank_zero_info('sg enabled') 
@@ -220,6 +229,8 @@ class CrabNet(nn.Module):
                 self.d_model, 
                 kwargs.get('sg_droprate', 0.2)
             )
+            if kwargs.get('norm', False):
+                self.sg_norm = nn.LayerNorm(self.d_model)
         if self.enable_mod.get('lp', False):
             rank_zero_info('lp enabled')
             self.lp_encoder = LatticeParametersEncoder(
@@ -228,6 +239,9 @@ class CrabNet(nn.Module):
                 self.d_model,
                 kwargs.get('lp_batch_norm', True) 
             )
+            if kwargs.get('norm', False):
+                self.lp_norm = nn.LayerNorm(self.d_model)
+
         if self.enable_mod.get('wk', False):
             rank_zero_info('wk enabled')
             self.wk_encoder = WyckoffEncoder(
@@ -242,6 +256,8 @@ class CrabNet(nn.Module):
                 kwargs.get('wk_droprate', 0.2),
                 tokens['comp']
             )
+            if kwargs.get('norm', False):
+                self.wk_norm = nn.LayerNorm(self.d_model)
         
         if self.enable_mod.get('geo', False):
             rank_zero_info('geo enabled')
@@ -250,6 +266,8 @@ class CrabNet(nn.Module):
                 kwargs.get('geo_apply_weights', False),
                 self.d_model
             )
+            if kwargs.get('norm', False):
+                self.geo_norm = nn.LayerNorm(self.d_model)
                     
         if residual_nn == 'roost':
             # use the Roost residual network
@@ -267,8 +285,9 @@ class CrabNet(nn.Module):
         self.n_mods = sum(self.enable_mod.values()) + 1
         rank_zero_info(f"{self.n_mods} encoders enabled")
         if self.n_mods>1:
-            self.modalities = nn.Parameter(torch.randn(1, self.n_mods + 1, self.d_model))
-            self.cls_token = nn.Parameter(torch.randn(1, 1, self.d_model))
+            self.modalities = nn.Parameter(torch.randn(1, 1, self.d_model))
+            if kwargs.get("cls_token", False):
+                self.cls_token = nn.Parameter(torch.randn(1, 1, self.d_model))
             encoder_layer = nn.TransformerEncoderLayer(
                 d_model=self.d_model,
                 nhead=kwargs.get('combined_nheads', 4),
@@ -280,71 +299,91 @@ class CrabNet(nn.Module):
                 encoder_layer, num_layers=kwargs.get('combined_layers', 3)
             )
 
-    def forward(self, src, frac, **kwargs):
+    def forward(self,  x_t: Tuple[torch.Tensor], x_lp: torch.Tensor):
         # missing_mask = src==self.tokens['comp']["[MISSING]"]
-        padding_mask = src== 0 # self.tokens['comp']["[PAD]"]
+        (   src,
+            frac,
+            sg_t,
+            wk_e,
+            wk_i,
+            pdd,
+            pdd_e
+            ) = x_t
+        # print(wk_i, wk_i.shape, frac, frac.shape)
+        padding_mask = src == self.tokens['comp']["[PAD]"] # self.tokens['comp']["[PAD]"]
 
         # src[missing_mask] = self.tokens['comp']["[PAD]"]
 
         comp_encoding = self.encoder(src, frac)
-    
+        if hasattr(self, 'comp_norm'):
+            comp_encoding = self.comp_norm(comp_encoding)
         # src, comp_encoding = sort_batched(src, comp_encoding)
 
         encodings = [comp_encoding]
-        sg_t = kwargs.get('sg_t', None)
-        x_lp = kwargs.get('x_lp', None)
-        wk_i = kwargs.get('wk_i', None)
-        wk_e = kwargs.get('wk_e', None)
-        pdd = kwargs.get('pdd', None)
-        pdd_e = kwargs.get('pdd_e', None)
 
         if self.enable_mod['sg'] and sg_t is not None:
             sg_encoding = self.sg_encoder(sg_t)
-            sg_encoding = sg_encoding.unsqueeze(1).expand(-1, comp_encoding.shape[1], -1)
-            encodings.append(sg_encoding)
+            if hasattr(self, 'sg_norm'):
+                sg_encoding = self.sg_norm(sg_encoding.view(sg_encoding.shape[0], 1, -1))
+            encodings.append(sg_encoding.view(sg_encoding.shape[0], 1, -1))
 
         if self.enable_mod['lp'] and x_lp is not None:
             lp_encodings = self.lp_encoder(x_lp)
-            lp_encodings = lp_encodings.unsqueeze(1).expand(-1, comp_encoding.shape[1], -1)
-            encodings.append(lp_encodings)
+            if hasattr(self, 'lp_norm'):
+                lp_encodings = self.lp_norm(lp_encodings.view(lp_encodings.shape[0], 1, -1))
+            encodings.append(lp_encodings.view(lp_encodings.shape[0], 1, -1))
 
         if self.enable_mod['wk'] and wk_e is not None and wk_i is not None:
             wk_encodings = self.wk_encoder(wk_e, wk_i) # bs, comp_len, n_embed
-            encodings.append(wk_encodings)
+            if hasattr(self, 'wk_norm'):
+                wk_encodings = self.wk_norm(wk_encodings)
+            encodings.append(wk_encodings.view(wk_encodings.shape[0], wk_encodings.shape[1], -1))
 
         if self.enable_mod['geo'] and pdd is not None and pdd_e is not None:
             geo_encodings = self.geo_encoder(pdd, pdd_e)
-            encodings.append(geo_encodings)
+            if hasattr(self, 'geo_norm'):
+                geo_encodings = self.geo_norm(geo_encodings)
+            encodings.append(geo_encodings.view(geo_encodings.shape[0], geo_encodings.shape[1], -1))
 
 
         # output = self.transfer_nn(output)
 
-        output = torch.stack(encodings, dim=2) if len(encodings) > 1 else encodings[0] # bs, comp_len, 2, d_model
+        output = torch.cat(encodings, dim=1) if len(encodings) > 1 else encodings[0] # bs, comp_len, 2, d_model
+        bs, comp_len = output.shape[0], output.shape[1]
+        padding_mask = F.pad(
+            padding_mask,
+            (0, output.shape[1] - padding_mask.shape[1]),
+            mode='constant',
+            value=0,
+        )
 
-        if self.n_mods>1:
-            bs, comp_len = output.shape[0], output.shape[1]
-            output = output.reshape(bs * comp_len, -1, self.d_model)
-            cls_tokens = self.cls_token.expand(bs * comp_len, -1, -1)
-            output = torch.cat((cls_tokens, output), dim=1)
-            output = output + self.modalities
-            mask = padding_mask.reshape(bs * comp_len, -1).expand(-1, self.n_mods)
-            cls_mask_pad = torch.zeros((bs * comp_len, 1), dtype=torch.bool, device=mask.device)
+        if self.n_mods>1 and self.apply_attention:
+            size = padding_mask.shape[1]
+            cls_tokens = None
+            if hasattr(self, 'cls_token'):
+                cls_tokens = self.cls_token.expand(bs, -1, -1)
+                size +=1
+            modalities = self.modalities.expand(bs, size, -1)
+            if cls_tokens is not None:
+                output = torch.cat((cls_tokens, output), dim=1)
+            output = output + modalities
             # Prepend it to the original padding mask -> shape becomes (B, num_patches + 1)
-            src_key_padding_mask = torch.cat((cls_mask_pad, mask), dim=1)
-        
-            output = self.transformer_encoder(output, src_key_padding_mask=src_key_padding_mask)
-            output = output[:, 0, :].reshape(bs, comp_len, self.d_model)
+            padding_mask = F.pad( padding_mask, (0, output.shape[1] - padding_mask.shape[1]), mode='constant', value=0)
+            
+            output = self.transformer_encoder(output, src_key_padding_mask=padding_mask)
+            if self.use_cls_token:
+                output = output[:, 0, :].reshape(bs, self.d_model)
         # average the "element contribution" at the end
         # mask so you only average "elements"
         mask = padding_mask.unsqueeze(-1).repeat(1, 1, self.out_dims)
         output = self.output_nn(output)  # simple linear
-        if self.avg:
+        if not self.use_cls_token:
             output = output.masked_fill(mask, 0)
             output = output.sum(dim=1) / (~mask).sum(dim=1)
-            output, logits = output.chunk(2, dim=-1)
-            probability = torch.ones_like(output)
-            probability[:, : logits.shape[-1]] = torch.sigmoid(logits)
-            output = output * probability
+        output, logits = output.chunk(2, dim=-1)
+        probability = torch.ones_like(output)
+        probability[:, : logits.shape[-1]] = torch.sigmoid(logits)
+        output = output * probability
 
         return output
 

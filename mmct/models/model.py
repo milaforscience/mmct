@@ -13,7 +13,7 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 import wandb
 
 from mmct.utils.utils import (Lamb, Lookahead, RobustL1, BCEWithLogitsLoss,
-                         EDM_CsvLoader, Scaler, DummyScaler, count_parameters, log_wandb_metrics, rank_zero_debug, rank_zero_info)
+                          Scaler, count_parameters, log_wandb_metrics, rank_zero_debug, rank_zero_info)
 from mmct.utils.optim import SWA
 
 
@@ -58,37 +58,15 @@ class Model():
         if self.capture_every is not None:
             rank_zero_debug(f'capturing attention tensors every {self.capture_every}')
 
-    def load_data(self, file_name, batch_size=2**9, train=False):
-        self.batch_size = batch_size
-        inference = not train
-        data_loaders = EDM_CsvLoader(csv_data=file_name,
-                                     batch_size=batch_size,
-                                     n_elements=self.n_elements,
-                                     inference=inference,
-                                     verbose=self.verbose,
-                                     drop_unary=self.drop_unary,
-                                     num_workers=self.cfg['model']['misc'].get('num_workers', 0),
-                                     tokens = self.cfg['vocab']['tokens'],
-                                     scale_lp = self.cfg['task']['scale_lp'],
-                                     data_path =  self.cfg['task']['src'].replace("$root", self.cfg['task']['root']),
-                                     scale=self.scale)
-        rank_zero_debug(f'loading data with up to {data_loaders.n_elements:0.0f} '
-              f'elements in the formula')
-
-        # update n_elements after loading dataset
-        self.n_elements = data_loaders.n_elements
-
-        data_loader = data_loaders.get_data_loaders(inference=inference)
-        y = data_loader.dataset.data[1]
-        if train:
-            self.train_len = len(y)
-            if self.classification:
-                self.scaler = DummyScaler(y)
-            else:
-                self.scaler = Scaler(y)
-            self.train_loader = data_loader
-        self.data_loader = data_loader
-
+    def load_data(self, dataloader: torch.utils.data.DataLoader, split: str):
+        # split can either be train or test. if train, split internally into train and val
+        self.batch_size = dataloader.batch_size
+        if split in ['val', 'test']:
+            self.data_loader = dataloader
+        else:
+            self.train_loader = dataloader
+            self.train_len = len(dataloader.dataset)
+        
 
     def train(self):
         
@@ -98,22 +76,20 @@ class Model():
         for i, data in enumerate(self.train_loader):
             self.step_count += 1
             log_wandb_metrics(self.fabric, {f"{self._log_prefix}/step": self.step_count}, step=self.step_count)
-            X, y, formula, sg, lp = data
-            y = self.scaler.scale(y)
-            src, frac = X.squeeze(-1).chunk(2, dim=1)
+            Xt, x_lp, y = data
             # add a small jitter to the input fractions to improve model
             # robustness and to increase stability
             # frac = frac * (1 + (torch.rand_like(frac)-0.5)*self.fudge)  # uniform
-            frac = frac * (1 + (torch.randn_like(frac))*self.fudge)  # normal
-            frac = torch.clamp(frac, 0, 1)
-            frac[src == 0] = 0
-            frac = frac / frac.sum(dim=1).unsqueeze(1).repeat(1, frac.shape[-1])
+            Xt[1] = Xt[1] * (1 + (torch.randn_like(Xt[1]))*self.fudge)  # normal
+            Xt[1] = torch.clamp(Xt[1], 0, 1)
+            Xt[1][Xt[0] == self.cfg['vocab']['tokens']['comp']["[PAD]"]] = 0
+            Xt[1] = Xt[1] / Xt[1].sum(dim=1).unsqueeze(1).repeat(1, Xt[1].shape[-1])
 
-            src = src.to(dtype=torch.long)
-            frac = frac.to(dtype=data_type_torch)
-            y = y.to(dtype=data_type_torch)
-            sg = sg.to(dtype=torch.long)
-            lp = lp.to(dtype=data_type_torch)
+            # src = src.to(dtype=torch.long)
+            # frac = frac.to(dtype=data_type_torch)
+            # y = y.to(dtype=data_type_torch)
+            # sg = sg.to(dtype=torch.long)
+            # lp = lp.to(dtype=data_type_torch)
 
             ##################################
             # Force evaluate dataset so that we can capture it in the hook
@@ -128,7 +104,7 @@ class Model():
                 self.capture_flag = False
             ##################################
 
-            output = self.model(src, frac, sg_t=sg, x_lp=lp)
+            output = self.model(Xt, x_lp)
             prediction, uncertainty = output.chunk(2, dim=-1)
             loss = self.criterion(prediction.view(-1),
                                   uncertainty.view(-1),
@@ -366,7 +342,7 @@ class Model():
 
     def predict(self, loader):
         len_dataset = len(loader.dataset)
-        n_atoms = int(len(loader.dataset[0][0])/2)
+        n_atoms = self.cfg['model']['arch']['context_len']['comp']
         act = np.zeros(len_dataset)
         pred = np.zeros(len_dataset)
         uncert = np.zeros(len_dataset)
@@ -376,22 +352,17 @@ class Model():
         self.model.eval()
         with torch.no_grad():
             for i, data in enumerate(loader):
-                X, y, formula, sg, lp = data
+                Xt, x_lp, y = data
                 if self.capture_flag:
                     self.formula_current = None
                     # HACK for PyTorch v1.8.0
                     # this output used to be a list, but is now a tuple
-                    if isinstance(formula, tuple):
-                        self.formula_current = list(formula)
-                    elif isinstance(formula, list):
-                        self.formula_current = formula.copy()
-                src, frac = X.squeeze(-1).chunk(2, dim=1)
-                src = src.to(dtype=torch.long)
-                frac = frac.to(dtype=data_type_torch)
-                y = y.to(dtype=data_type_torch)
-                sg = sg.to(dtype=torch.long)
-                lp = lp.to(dtype=data_type_torch)
-                output = self.model(src, frac, sg_t=sg, x_lp=lp)
+                    if isinstance(Xt[0], tuple):
+                        self.formula_current = list(Xt[0])
+                    elif isinstance(Xt[0], list):
+                        self.formula_current = Xt[0].copy()
+                
+                output = self.model(Xt, x_lp)
                 prediction, uncertainty = output.chunk(2, dim=-1)
                 scaler_std = self.scaler.std.to(
                     device=uncertainty.device, dtype=uncertainty.dtype
@@ -405,12 +376,13 @@ class Model():
                                  i*self.batch_size+len(y),
                                  1)
 
-                atoms[data_loc, :] = src.cpu().numpy().astype('int32')
-                fractions[data_loc, :] = frac.cpu().numpy().astype('float32')
-                act[data_loc] = y.view(-1).cpu().numpy().astype('float32')
+                atoms[data_loc, :] = Xt[0].cpu().numpy().astype('int32')
+                fractions[data_loc, :] = Xt[1].cpu().numpy().astype('float32')
+                actual = self.scaler.unscale(y)
+                act[data_loc] = actual.view(-1).cpu().numpy().astype('float32')
                 pred[data_loc] = prediction.view(-1).cpu().detach().numpy().astype('float32')
                 uncert[data_loc] = uncertainty.view(-1).cpu().detach().numpy().astype('float32')
-                formulae[data_loc] = formula
+                formulae[data_loc] = Xt[0].cpu().numpy().astype('int32').tolist()
         self.model.train()
 
         return (act, pred, formulae, uncert)
@@ -443,6 +415,9 @@ class Model():
         self.model.load_state_dict(network['weights'])
         self.scaler.load_state_dict(network['scaler_state'])
         self.model_name = network['model_name']
+
+    def set_scaler(self, scaler):
+        self.scaler = scaler
 
 
 # %%
